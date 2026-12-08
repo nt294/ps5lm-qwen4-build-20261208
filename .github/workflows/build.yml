@@ -1,0 +1,115 @@
+name: Build pinned PS5LM Qwen4 native app
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ps5lm-native-build
+  cancel-in-progress: false
+jobs:
+  native-title:
+    name: Build and statically validate native PS5 title
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container:
+      image: debian:trixie-20261020-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
+      options: --cpus 2
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      BUILD_JOBS: '2'
+      LLVM_CONFIG: /usr/bin/llvm-config-19
+      SOURCE_REV: 95dc512fc3b469341e8f42e72203ec0df78b08b1
+    steps:
+      - name: Install public cross-build prerequisites
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential git ca-certificates wget curl unzip rsync cmake ninja-build \
+            clang-19 llvm-19-dev lld-19 libclang-rt-19-dev libclang-19-dev libclang-cpp19-dev \
+            libllvmspirvlib-19-dev libclc-19-dev spirv-tools spirv-headers glslang-tools \
+            meson pkgconf flex bison python3 python3-mako python3-yaml python3-packaging python3-setuptools \
+            zlib1g-dev libzstd-dev libffi-dev libedit-dev libxml2-dev libvulkan-dev glslc ffmpeg xxd
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+      - name: Fetch exact public PS5LM source and pinned submodules
+        run: |
+          set -euo pipefail
+          git init source
+          git -C source fetch --depth 1 https://github.com/cobanov/PS5LM.git "$SOURCE_REV"
+          git -C source checkout --detach FETCH_HEAD
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_REV"
+          git -C source submodule update --init --depth 1
+          git -C source submodule status > source-pins.txt
+          test -f source/patches/0037-qwen4-pretokenizer.patch
+          test -f source/patches/0040-moe-stream.patch
+          test -f source/patches/0042-ps5-apr-turbo.patch
+      - name: Disable app and llama file logs (no model or private inputs)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('source/ps5/app/main.cpp')
+          text = p.read_text()
+          replacements = {
+              'log(root + "/app.log")': 'log("/dev/null")',
+              'llama_log(root + "/llama.log")': 'llama_log("/dev/null")',
+          }
+          for old, new in replacements.items():
+              assert text.count(old) == 1, old
+              text = text.replace(old, new)
+          p.write_text(text)
+          PY
+          git -C source diff --check
+          git -C source diff -- ps5/app/main.cpp > privacy-log-paths.patch
+      - name: Check model planner and build-script regressions (synthetic, no weights)
+        run: |
+          set -euo pipefail
+          cd source
+          for script in scripts/*.sh ps5/app/ps5cc ps5/app/ps5cxx; do bash -n "$script"; done
+          PYTHONPYCACHEPREFIX=build/pycache python3 -m unittest discover -s tests -p 'test_build_app.py' -v
+          mkdir -p build
+          c++ -std=c++17 -O1 ps5/app/model_plan_test.cpp ps5/app/model_plan.cpp -o build/model_plan_test
+          build/model_plan_test
+      - name: Build SDK runtime, patched RADV, Qwen4 streaming engine and native app
+        run: |
+          set -euo pipefail
+          cd source
+          scripts/test-native-build.sh
+      - name: Package checked title and technical provenance
+        run: |
+          set -euo pipefail
+          test -f source/build/native-ci/result.json
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          result = json.loads(Path('source/build/native-ci/result.json').read_text())
+          assert result['status'] == 'passed'
+          title = Path('source/build/app-ps5/title/PPSA99575')
+          files = {}
+          for p in sorted(title.rglob('*')):
+              assert not p.is_symlink(), str(p)
+              if p.is_file():
+                  files[str(p.relative_to(title))] = {'size': p.stat().st_size, 'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}
+          manifest = {'repository': 'cobanov/PS5LM', 'source_revision': os.environ['SOURCE_REV'], 'build_run_id': os.environ['GITHUB_RUN_ID'], 'privacy_change': 'Only app.log and llama.log paths redirected to /dev/null; no model/core changes', 'source_submodules': Path('source-pins.txt').read_text(), 'validation': result, 'files': files, 'console_execution_tested': False, 'model_weights_included': False, 'optional_browser_ui': 'omitted by upstream static-validation script; native TV UI and HTTP API built', 'model_planner': 'Upstream planner requires explicit app-args.txt for oversized Qwen4; no unmerged planner patch applied'}
+          Path('BUILD-MANIFEST.json').write_text(json.dumps(manifest, indent=2)+'\n')
+          PY
+          mkdir -p package
+          cp BUILD-MANIFEST.json privacy-log-paths.patch source-pins.txt package/
+          cp source/build/native-ci/result.json package/STATIC-VALIDATION.json
+          cp source/LICENSE package/LICENSE
+          cp -a source/build/app-ps5/title/PPSA99575 package/
+          cp source/build/app-ps5/launch-PPSA99575.elf package/
+          tar -czf ps5lm-qwen4-native.tar.gz -C package .
+          sha256sum ps5lm-qwen4-native.tar.gz > ps5lm-qwen4-native.tar.gz.sha256
+      - name: Upload built app, checksums and provenance (no model weights)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ps5lm-qwen4-native
+          path: |
+            ps5lm-qwen4-native.tar.gz
+            ps5lm-qwen4-native.tar.gz.sha256
+          retention-days: 7
+          if-no-files-found: error
